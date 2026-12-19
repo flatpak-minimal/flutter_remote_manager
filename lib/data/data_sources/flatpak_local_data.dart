@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:ffi';
-import 'dart:io';
 
 import 'package:flatpak_dart/flatpak_dart.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../helpers/errors_exception.dart';
 import '../appstream/appstream_catalog_service.dart';
@@ -11,11 +11,14 @@ import '../models/installation_model.dart';
 import '../models/remote_model.dart';
 import 'flatpak_event_data.dart';
 
-/// Holds the two `flatpak_dart` clients the app needs: a user-scoped one
-/// (used for essentially everything - installs, launches, browsing) and a
-/// system-scoped one (used only to surface the system installation's
-/// remotes in the system-info screen, mirroring what the old
-/// `getSystemInstallations()` pigeon call exposed).
+/// Holds the two `flatpak_dart` clients the app needs: a system-scoped one
+/// for installs, launches and browsing, and a user-scoped one used only to
+/// surface the user installation's remotes in the system-info screen.
+///
+/// Apps go into the system installation because the app is sandboxed:
+/// flatpak-system-helper deploys them on the host and runs the apply_extra
+/// step of extra-data apps (Chrome) there. A user installation would run
+/// that step in this sandbox, which cannot run the bwrap it needs.
 class FlatpakClients {
   final FlatpakClient user;
   final FlatpakClient system;
@@ -42,6 +45,8 @@ abstract class FlatpakLocalDataSource {
   Future<List<ApplicationModel>> getApplicationsInstalled();
   Future<List<ApplicationModel>> getApplicationsUpdate();
   Future<List<ApplicationModel>> getApplicationsRemote(String remoteId);
+  bool hasCatalog(String remoteId);
+  Future<bool> refreshCatalog(String remoteId);
   Future<bool> applicationInstall(String id);
   Future<bool> applicationUninstall(String id);
   Future<bool> applicationUpdate(String id);
@@ -59,9 +64,10 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
     this._clients,
     this._eventDataSource, {
     AppstreamCatalogService? appstream,
-  }) : _appstream = appstream ?? AppstreamCatalogService.instance;
+  }) : _appstream =
+            appstream ?? AppstreamCatalogService(_clients.system.appStream);
 
-  FlatpakClient get _client => _clients.user;
+  FlatpakClient get _client => _clients.system;
 
   // ── System info ─────────────────────────────────────────────────────
   //
@@ -121,7 +127,7 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
   @override
   Future<InstallationModel> getUserInstallation() async {
     try {
-      final remotes = await _client.listRemotes();
+      final remotes = await _clients.user.listRemotes();
       return InstallationModel.forScope(
         isUser: true,
         remotes: remotes.map(RemoteModel.fromFlatpakRemote).toList(),
@@ -157,38 +163,64 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
 
   // ── Application discovery ──────────────────────────────────────────
 
-  String get _userInstallationBase {
-    final home = Platform.environment['HOME'] ?? '.';
-    final xdgDataHome = Platform.environment['XDG_DATA_HOME'];
-    return xdgDataHome != null
-        ? '$xdgDataHome/flatpak'
-        : '$home/.local/share/flatpak';
+  /// Display metadata of [appIds] from [remote]'s catalog. Apps the catalog
+  /// does not list are missing from the result.
+  Future<Map<String, AppstreamComponentInfo>> _lookupAppstream(
+    String remote,
+    Iterable<String> appIds,
+  ) {
+    if (remote.isEmpty) return Future.value(const {});
+    return _appstream.lookupAll(remote: remote, appIds: appIds);
   }
 
-  Future<AppstreamComponentInfo> _lookupAppstream(
-    String remote,
-    String appId,
-  ) {
-    if (remote.isEmpty) return Future.value(AppstreamComponentInfo.empty);
-    return _appstream.lookup(
-      installationBase: _userInstallationBase,
-      remote: remote,
-      appId: appId,
-    );
+  /// Downloads [remote]'s AppStream catalog into the system installation.
+  /// A disabled remote is skipped: fetching from it can only fail, and may
+  /// first wait for its host to time out.
+  Future<bool> _fetchAppstream(String remote) async {
+    try {
+      final remotes = await _client.listRemotes();
+      final match = remotes.where((r) => r.name == remote);
+      if (match.isEmpty || match.first.disabled) return false;
+      await _client.appStream.refresh(remote);
+      return true;
+    } catch (e) {
+      debugPrint('[FlatpakLocalData] AppStream fetch for "$remote" failed: $e');
+      return false;
+    }
+  }
+
+  @override
+  bool hasCatalog(String remoteId) => _appstream.hasCatalog(remoteId);
+
+  @override
+  Future<bool> refreshCatalog(String remoteId) =>
+      _appstream.refresh(remoteId, _fetchAppstream);
+
+  /// Lookups grouped by origin, one pass over each catalog.
+  Future<List<AppstreamComponentInfo>> _lookupEach(
+    List<({String origin, String id})> apps,
+  ) async {
+    final byOrigin = <String, Set<String>>{};
+    for (final app in apps) {
+      byOrigin.putIfAbsent(app.origin, () => {}).add(app.id);
+    }
+    final found = {
+      for (final entry in byOrigin.entries)
+        entry.key: await _lookupAppstream(entry.key, entry.value),
+    };
+    return [
+      for (final app in apps)
+        found[app.origin]?[app.id] ?? AppstreamComponentInfo.empty,
+    ];
   }
 
   @override
   Future<List<ApplicationModel>> getApplicationsInstalled() async {
     try {
       final apps = await _client.listApplications();
-      // The appstream lookup for each app is an independent SQLite query
-      // against a (per-remote) catalog that's already been parsed and
-      // cached by `AppstreamCatalogService` - running them concurrently
-      // instead of one-at-a-time avoids paying N sequential await
-      // round-trips for what is otherwise embarrassingly parallel work.
-      final appstreams = await Future.wait(
-        apps.map((app) => _lookupAppstream(app.origin, app.ref.name)),
-      );
+      final appstreams = await _lookupEach([
+        for (final app in apps) (origin: app.origin, id: app.ref.name),
+      ]);
       return [
         for (var i = 0; i < apps.length; i++)
           ApplicationModel.fromFlatpakApplication(
@@ -219,11 +251,9 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
         }),
       );
 
-      final appstreams = await Future.wait([
+      final appstreams = await _lookupEach([
         for (var i = 0; i < refs.length; i++)
-          infos[i] != null
-              ? _lookupAppstream(infos[i]!.origin, refs[i].name)
-              : Future.value(AppstreamComponentInfo.empty),
+          (origin: infos[i]?.origin ?? '', id: refs[i].name),
       ]);
 
       return [
@@ -249,22 +279,24 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
   ) async {
     try {
       final refs = await _client.remotes
-          .listApps(remoteId, includeRuntimes: false)
+          .listApps(remoteId, includeRuntimes: false, waylandOnly: true)
           .toList();
-      // Same rationale as `getApplicationsInstalled`: the remote's
-      // AppStream catalog is built/cached once (see
-      // `AppstreamCatalogService._catalogFor`), so the per-app lookups
-      // below are independent queries that can run concurrently instead
-      // of serially blocking on each other.
-      final appstreams = await Future.wait(
-        refs.map((ref) => _lookupAppstream(remoteId, ref.name)),
+      // flatpak only downloads a remote's catalog once something asks for
+      // it. Without one the apps are listed by ID; the store retries the
+      // catalog later.
+      if (refs.isNotEmpty && !_appstream.hasCatalog(remoteId)) {
+        await refreshCatalog(remoteId);
+      }
+      final found = await _lookupAppstream(
+        remoteId,
+        refs.map((ref) => ref.name),
       );
       return [
         for (var i = 0; i < refs.length; i++)
           ApplicationModel.fromRemoteRef(
             refs[i],
             origin: remoteId,
-            appstream: appstreams[i],
+            appstream: found[refs[i].name] ?? AppstreamComponentInfo.empty,
           ),
       ];
     } on FlatpakException catch (e) {

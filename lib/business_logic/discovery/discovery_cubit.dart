@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../data/models/application_model.dart';
@@ -13,6 +16,26 @@ class DiscoveryCubit extends Cubit<DiscoveryState> {
   final List<String> _availableRemotes = [];
   List<Application> _allApps = [];
   List<Application> _updateApps = [];
+
+  /// Apps of each remote as last loaded.
+  final Map<String, List<Application>> _remoteApps = {};
+
+  /// Remotes to load again: listing them failed, or their apps were listed
+  /// without a catalog.
+  final Set<String> _pendingRemotes = {};
+  Timer? _retryTimer;
+  int _retryCount = 0;
+
+  /// What each cached category was built from, to build it again when a
+  /// remote's apps change.
+  final Map<String, List<String>> _categoryIds = {};
+  final Map<String, String> _remoteCategories = {};
+
+  /// Downloads newer catalogs 1 minute after the first load, then every
+  /// [_refreshInterval].
+  Timer? _refreshTimer;
+  bool _refreshing = false;
+  static const _refreshInterval = Duration(hours: 6);
 
   DiscoveryCubit({required this.flatpakRepository}) : super(DiscoveryInitial());
 
@@ -66,23 +89,16 @@ class DiscoveryCubit extends Cubit<DiscoveryState> {
       emit(DiscoveryLoading());
     }
 
-    final allApps = <Application>[];
-
+    _remoteApps.clear();
+    _pendingRemotes.clear();
     for (final remote in _availableRemotes) {
       debugPrint('[DiscoveryCubit] Fetching apps from remote: $remote');
-      final result = await flatpakRepository.getApplicationsRemote(remote);
-      result.fold(
-            (failure) {
-          debugPrint('[DiscoveryCubit] Error loading remote $remote: ${failure.message}');
-        },
-            (apps) {
-          debugPrint('[DiscoveryCubit] Loaded ${apps.length} apps from $remote');
-          allApps.addAll(apps);
-        },
-      );
+      await _loadRemote(remote);
     }
+    _rebuild();
+    _scheduleRetry();
+    _refreshTimer ??= Timer(const Duration(minutes: 1), _refreshCatalogs);
 
-    _allApps = allApps;
     debugPrint('[DiscoveryCubit] Total apps loaded: ${_allApps.length}');
 
     if (_allApps.isNotEmpty && _allApps.length >= 5) {
@@ -159,6 +175,18 @@ class DiscoveryCubit extends Cubit<DiscoveryState> {
       }
     }
 
+    _categoryIds[categoryName] = appIds;
+    _categoryCache[categoryName] = _matchCategory(categoryName, appIds);
+
+    emit(
+      DiscoveryLoaded(
+        categoryApps: Map.from(_categoryCache),
+        availableRemotes: _availableRemotes,
+      ),
+    );
+  }
+
+  List<Application> _matchCategory(String categoryName, List<String> appIds) {
     debugPrint('[DiscoveryCubit] Loading category "$categoryName" with ${appIds.length} app IDs');
     debugPrint('[DiscoveryCubit] Searching in ${_allApps.length} available apps');
 
@@ -219,14 +247,7 @@ class DiscoveryCubit extends Cubit<DiscoveryState> {
 
     debugPrint('[DiscoveryCubit] Category "$categoryName": matched $matchedCount/${appIds.length} apps');
 
-    _categoryCache[categoryName] = categoryApps;
-
-    emit(
-      DiscoveryLoaded(
-        categoryApps: Map.from(_categoryCache),
-        availableRemotes: _availableRemotes,
-      ),
-    );
+    return categoryApps;
   }
 
   Future<void> loadRemoteApps(String category, String remoteId) async {
@@ -248,6 +269,7 @@ class DiscoveryCubit extends Cubit<DiscoveryState> {
         emit(DiscoveryError(failure.message));
       },
           (apps) {
+        _remoteCategories[category] = remoteId;
         _categoryCache[category] = apps;
         emit(
           DiscoveryLoaded(
@@ -351,6 +373,105 @@ class DiscoveryCubit extends Cubit<DiscoveryState> {
     _allApps.clear();
     _categoryCache.clear();
     await loadAllApps(forceReload: true);
+  }
+
+  /// Loads [remote]'s apps into [_remoteApps], and marks it for another try
+  /// when that fails or its catalog is missing.
+  Future<void> _loadRemote(String remote) async {
+    final result = await flatpakRepository.getApplicationsRemote(remote);
+    result.fold(
+      (failure) {
+        debugPrint('[DiscoveryCubit] Error loading remote $remote: ${failure.message}');
+        _pendingRemotes.add(remote);
+      },
+      (apps) {
+        debugPrint('[DiscoveryCubit] Loaded ${apps.length} apps from $remote');
+        _remoteApps[remote] = apps;
+        if (apps.isNotEmpty && !flatpakRepository.hasCatalog(remote)) {
+          _pendingRemotes.add(remote);
+        } else {
+          _pendingRemotes.remove(remote);
+        }
+      },
+    );
+  }
+
+  /// Builds [_allApps] and the cached categories from [_remoteApps].
+  void _rebuild() {
+    _allApps = [
+      for (final remote in _availableRemotes) ...?_remoteApps[remote],
+    ];
+    _categoryIds.forEach((name, ids) {
+      _categoryCache[name] = _matchCategory(name, ids);
+    });
+    _remoteCategories.forEach((name, remote) {
+      _categoryCache[name] = _remoteApps[remote] ?? [];
+    });
+  }
+
+  /// Shows the rebuilt lists, unless search results are on screen.
+  void _emitUpdated() {
+    if (isClosed || state is DiscoverySearchResults) return;
+    emit(
+      DiscoveryLoaded(
+        categoryApps: Map.from(_categoryCache),
+        availableRemotes: _availableRemotes,
+      ),
+    );
+  }
+
+  /// Loads the pending remotes again after 2, 4, 8 ... up to 300 s.
+  void _scheduleRetry() {
+    _retryTimer?.cancel();
+    if (_pendingRemotes.isEmpty) {
+      _retryCount = 0;
+      return;
+    }
+    _retryCount++;
+    final delay = Duration(seconds: min(300, 2 << min(_retryCount - 1, 8)));
+    debugPrint('[DiscoveryCubit] Retrying $_pendingRemotes in ${delay.inSeconds} s');
+    _retryTimer = Timer(delay, () async {
+      for (final remote in _pendingRemotes.toList()) {
+        await _loadRemote(remote);
+      }
+      if (isClosed) return;
+      _rebuild();
+      _emitUpdated();
+      _scheduleRetry();
+    });
+  }
+
+  /// Downloads each remote's catalog again and reloads the remotes whose
+  /// catalog changed. Remotes without one are left to [_scheduleRetry].
+  Future<void> _refreshCatalogs() async {
+    if (_refreshing || isClosed) return;
+    _refreshing = true;
+    var changed = false;
+    try {
+      for (final remote in List.of(_availableRemotes)) {
+        if (!flatpakRepository.hasCatalog(remote)) continue;
+        if (await flatpakRepository.refreshCatalog(remote)) {
+          debugPrint('[DiscoveryCubit] New catalog for $remote');
+          await _loadRemote(remote);
+          changed = true;
+        }
+      }
+    } finally {
+      _refreshing = false;
+    }
+    if (isClosed) return;
+    if (changed) {
+      _rebuild();
+      _emitUpdated();
+    }
+    _refreshTimer = Timer(_refreshInterval, _refreshCatalogs);
+  }
+
+  @override
+  Future<void> close() {
+    _retryTimer?.cancel();
+    _refreshTimer?.cancel();
+    return super.close();
   }
 
   List<Application> getCategoryApps(String category) {
