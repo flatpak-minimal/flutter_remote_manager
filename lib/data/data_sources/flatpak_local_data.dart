@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:ffi';
-import 'dart:io';
 
 import 'package:flatpak_dart/flatpak_dart.dart';
 import 'package:flutter/foundation.dart';
@@ -46,6 +45,8 @@ abstract class FlatpakLocalDataSource {
   Future<List<ApplicationModel>> getApplicationsInstalled();
   Future<List<ApplicationModel>> getApplicationsUpdate();
   Future<List<ApplicationModel>> getApplicationsRemote(String remoteId);
+  bool hasCatalog(String remoteId);
+  Future<bool> refreshCatalog(String remoteId);
   Future<bool> applicationInstall(String id);
   Future<bool> applicationUninstall(String id);
   Future<bool> applicationUpdate(String id);
@@ -63,7 +64,8 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
     this._clients,
     this._eventDataSource, {
     AppstreamCatalogService? appstream,
-  }) : _appstream = appstream ?? AppstreamCatalogService.instance;
+  }) : _appstream =
+            appstream ?? AppstreamCatalogService(_clients.system.appStream);
 
   FlatpakClient get _client => _clients.system;
 
@@ -161,22 +163,14 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
 
   // ── Application discovery ──────────────────────────────────────────
 
-  /// The system installation [_client] works on; libflatpak reads
-  /// FLATPAK_SYSTEM_DIR the same way.
-  String get _installationBase =>
-      Platform.environment['FLATPAK_SYSTEM_DIR'] ?? '/var/lib/flatpak';
-
-  Future<AppstreamComponentInfo> _lookupAppstream(
+  /// Display metadata of [appIds] from [remote]'s catalog. Apps the catalog
+  /// does not list are missing from the result.
+  Future<Map<String, AppstreamComponentInfo>> _lookupAppstream(
     String remote,
-    String appId,
+    Iterable<String> appIds,
   ) {
-    if (remote.isEmpty) return Future.value(AppstreamComponentInfo.empty);
-    return _appstream.lookup(
-      installationBase: _installationBase,
-      remote: remote,
-      appId: appId,
-      fetch: _fetchAppstream,
-    );
+    if (remote.isEmpty) return Future.value(const {});
+    return _appstream.lookupAll(remote: remote, appIds: appIds);
   }
 
   /// Downloads [remote]'s AppStream catalog into the system installation.
@@ -196,17 +190,37 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
   }
 
   @override
+  bool hasCatalog(String remoteId) => _appstream.hasCatalog(remoteId);
+
+  @override
+  Future<bool> refreshCatalog(String remoteId) =>
+      _appstream.refresh(remoteId, _fetchAppstream);
+
+  /// Lookups grouped by origin, one pass over each catalog.
+  Future<List<AppstreamComponentInfo>> _lookupEach(
+    List<({String origin, String id})> apps,
+  ) async {
+    final byOrigin = <String, Set<String>>{};
+    for (final app in apps) {
+      byOrigin.putIfAbsent(app.origin, () => {}).add(app.id);
+    }
+    final found = {
+      for (final entry in byOrigin.entries)
+        entry.key: await _lookupAppstream(entry.key, entry.value),
+    };
+    return [
+      for (final app in apps)
+        found[app.origin]?[app.id] ?? AppstreamComponentInfo.empty,
+    ];
+  }
+
+  @override
   Future<List<ApplicationModel>> getApplicationsInstalled() async {
     try {
       final apps = await _client.listApplications();
-      // The appstream lookup for each app is an independent SQLite query
-      // against a (per-remote) catalog that's already been parsed and
-      // cached by `AppstreamCatalogService` - running them concurrently
-      // instead of one-at-a-time avoids paying N sequential await
-      // round-trips for what is otherwise embarrassingly parallel work.
-      final appstreams = await Future.wait(
-        apps.map((app) => _lookupAppstream(app.origin, app.ref.name)),
-      );
+      final appstreams = await _lookupEach([
+        for (final app in apps) (origin: app.origin, id: app.ref.name),
+      ]);
       return [
         for (var i = 0; i < apps.length; i++)
           ApplicationModel.fromFlatpakApplication(
@@ -237,11 +251,9 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
         }),
       );
 
-      final appstreams = await Future.wait([
+      final appstreams = await _lookupEach([
         for (var i = 0; i < refs.length; i++)
-          infos[i] != null
-              ? _lookupAppstream(infos[i]!.origin, refs[i].name)
-              : Future.value(AppstreamComponentInfo.empty),
+          (origin: infos[i]?.origin ?? '', id: refs[i].name),
       ]);
 
       return [
@@ -269,32 +281,22 @@ class FlatpakLocalDataSourceImpl implements FlatpakLocalDataSource {
       final refs = await _client.remotes
           .listApps(remoteId, includeRuntimes: false, waylandOnly: true)
           .toList();
-      // Without its catalog the store has no names, icons or categories to
-      // show: count the remote as failed, so that loading it is retried.
-      if (refs.isNotEmpty &&
-          !await _appstream.hasCatalog(
-            installationBase: _installationBase,
-            remote: remoteId,
-            fetch: _fetchAppstream,
-          )) {
-        throw PlatformException(
-          'Could not get the app catalog of "$remoteId"',
-        );
+      // flatpak only downloads a remote's catalog once something asks for
+      // it. Without one the apps are listed by ID; the store retries the
+      // catalog later.
+      if (refs.isNotEmpty && !_appstream.hasCatalog(remoteId)) {
+        await refreshCatalog(remoteId);
       }
-      // Same rationale as `getApplicationsInstalled`: the remote's
-      // AppStream catalog is built/cached once (see
-      // `AppstreamCatalogService._catalogFor`), so the per-app lookups
-      // below are independent queries that can run concurrently instead
-      // of serially blocking on each other.
-      final appstreams = await Future.wait(
-        refs.map((ref) => _lookupAppstream(remoteId, ref.name)),
+      final found = await _lookupAppstream(
+        remoteId,
+        refs.map((ref) => ref.name),
       );
       return [
         for (var i = 0; i < refs.length; i++)
           ApplicationModel.fromRemoteRef(
             refs[i],
             origin: remoteId,
-            appstream: appstreams[i],
+            appstream: found[refs[i].name] ?? AppstreamComponentInfo.empty,
           ),
       ];
     } on FlatpakException catch (e) {

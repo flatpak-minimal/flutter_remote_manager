@@ -21,6 +21,29 @@ flutter run -d linux
 Running under `homescreen` instead needs a custom device configured and the app built as
 an ivi-homescreen bundle — the packaging repo does that via `emb bundle`.
 
+## Packaging needs
+
+The app installs into the system installation, so `flatpak-system-helper` deploys apps on
+the host and runs the `apply_extra` step of extra-data apps such as Chrome there. When the
+app runs as a Flatpak, it needs:
+
+- the system helper and polkit on the system bus, and the Flatpak session service:
+
+  ```
+  --talk-name=org.freedesktop.Flatpak
+  --system-talk-name=org.freedesktop.Flatpak.SystemHelper
+  --system-talk-name=org.freedesktop.PolicyKit1
+  ```
+
+- the host's `/var/tmp`, where libflatpak stages downloads for the helper
+  (`--filesystem=/var/tmp`), and read access to the system installation for its
+  AppStream catalogs (`--filesystem=/var/lib/flatpak:ro`);
+- a polkit rule that lets the user the app runs as install, update and uninstall
+  without a prompt. The stock rule wants a wheel member in an active local session, which
+  a kiosk or IVI session usually is not. AGL's rule (`50-agl-flatpak.rules` in
+  meta-agl-demo) allows every `org.freedesktop.Flatpak.*` action except
+  `override-parental-controls` for `agl-driver`.
+
 ## Native dependencies
 
 `flatpak_dart`'s build hook compiles a C++ bridge, so a first build produces three

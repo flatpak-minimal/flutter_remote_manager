@@ -136,6 +136,13 @@ class FlatpakRepositoryImpl implements FlatpakRepository {
   }
 
   @override
+  bool hasCatalog(String remoteId) => localDataSource.hasCatalog(remoteId);
+
+  @override
+  Future<bool> refreshCatalog(String remoteId) =>
+      localDataSource.refreshCatalog(remoteId);
+
+  @override
   Future<Either<Failure, List<Application>>> getApplicationsUpdate() async {
     try {
       final apps = await localDataSource.getApplicationsUpdate();

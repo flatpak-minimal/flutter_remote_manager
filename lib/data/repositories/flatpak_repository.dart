@@ -33,6 +33,13 @@ abstract class FlatpakRepository {
       );
   Future<Either<Failure, List<Application>>> getApplicationsUpdate();
 
+  /// Whether a catalog of [remoteId] has been downloaded.
+  bool hasCatalog(String remoteId);
+
+  /// Downloads [remoteId]'s catalog again; true when a different one is now
+  /// on disk.
+  Future<bool> refreshCatalog(String remoteId);
+
   // Application Management
   Future<Either<Failure, bool>> installApplication(String appId);
   Future<Either<Failure, bool>> uninstallApplication(String appId);
